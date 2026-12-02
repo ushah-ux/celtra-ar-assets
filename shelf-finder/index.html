@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Find it on the shelf</title>
+<!--
+  Camera shelf finder for Celtra in-store ads (opened from the ad's "Find it on the shelf" button).
+  The shopper points the rear camera at the shelf; when a product is recognised, a frame locks onto it.
+  Two ways to recognise:
+    Packaged products (anything with a printed front: cereal, candy, snacks, drinks, wine, beauty...): the pack image.
+      t        pack/label image (repeat t for several products: flavours, sizes, a whole range)
+      n        name for each t, in the same order (e.g. t=a.png&n=Original&t=b.png&n=Honey)
+      mind     optional precompiled MindAR target (.mind) for all the t images, faster start
+    Loose produce: an object-recognition model that knows a few kinds (apple, banana, broccoli, carrot, orange).
+      produce  comma list, e.g. produce=banana or produce=apple,orange
+  Shared:  p product/brand name   a aisle   sec section   side left|right   shelf shelf text
+           store store name   shop link for the "Shop" button   c accent colour (hex, no #)
+  Recognition runs on the phone (MindAR / TensorFlow.js COCO-SSD, both open source); the camera image isn't uploaded.
+-->
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+<style>
+  :root { --accent: #E0425B; --ink: #fff; --bg: #1d1214; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font: 15px/1.35 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif; overflow: hidden; }
+  #ar { position: fixed; inset: 0; }
+  #ar video.own { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #boxes { position: fixed; inset: 0; z-index: 4; pointer-events: none; }
+  .bar { position: fixed; left: 0; right: 0; z-index: 10; padding: 12px 16px; box-sizing: border-box; }
+  .top { top: 0; padding-top: max(12px, env(safe-area-inset-top)); background: linear-gradient(rgba(20,10,12,.85), rgba(20,10,12,0)); }
+  .top .p { font-weight: 700; font-size: 17px; }
+  .top .where { font-size: 13px; opacity: .9; margin-top: 2px; }
+  .top .aisle { display: inline-block; background: var(--accent); color: #fff; font-weight: 800; border-radius: 6px; padding: 1px 7px; margin-right: 6px; }
+  .bottom { bottom: 0; padding-bottom: max(16px, env(safe-area-inset-bottom)); text-align: center; background: linear-gradient(rgba(20,10,12,0), rgba(20,10,12,.85)); }
+  .msg { font-size: 15px; margin-bottom: 10px; min-height: 20px; }
+  .msg.found { font-weight: 800; font-size: 18px; color: #fff; text-shadow: 0 1px 6px rgba(0,0,0,.6); }
+  button, .btn { font: 700 15px inherit; font-family: inherit; color: #fff; background: var(--accent); border: 0; border-radius: 22px; padding: 11px 22px; text-decoration: none; display: inline-block; }
+  .start { position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 24px; box-sizing: border-box; background: var(--bg); }
+  .thumbs { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin: 18px 0; max-width: 92vw; }
+  .thumbs img { max-height: 30vh; max-width: 40vw; border-radius: 10px; box-shadow: 0 6px 24px rgba(0,0,0,.4); }
+  .thumbs.many img { max-height: 16vh; max-width: 24vw; }
+  .thumbs .emoji { font-size: 64px; }
+  .start .sub { opacity: .85; max-width: 320px; margin-bottom: 18px; }
+  .hidden { display: none !important; }
+  .scan { position: fixed; left: 50%; top: 50%; width: 46vw; height: 46vw; max-width: 240px; max-height: 240px; transform: translate(-50%, -50%); z-index: 5; pointer-events: none;
+    border: 2px solid rgba(255,255,255,.55); border-radius: 18px; animation: pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 50% { transform: translate(-50%, -50%) scale(1.06); border-color: rgba(255,255,255,.25); } }
+  .mindar-ui-overlay { display: none !important; }
+</style>
+</head>
+<body>
+<div id="ar"></div>
+<canvas id="boxes"></canvas>
+<div class="bar top"><div class="p"></div><div class="where"></div></div>
+<div class="scan hidden"></div>
+<div class="bar bottom"><div class="msg">Getting the camera ready…</div><span class="actions"></span></div>
+<div class="start">
+  <div class="p" style="font-weight:800;font-size:20px"></div>
+  <div class="thumbs"></div>
+  <div class="sub"></div>
+  <button id="go" disabled>Preparing…</button>
+</div>
+<script type="module">
+const q = new URLSearchParams(location.search);
+const P = q.get("p") || "", A = q.get("a"), SEC = q.get("sec"), SIDE = q.get("side"), SHELF = q.get("shelf"), STORE = q.get("store");
+const accent = /^[0-9a-f]{6}$/i.test(q.get("c") || "") ? "#" + q.get("c") : "#E0425B";
+document.documentElement.style.setProperty("--accent", accent);
+const $ = (s) => document.querySelector(s);
+const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const msg = $(".bottom .msg"), go = $("#go");
+const safeUrl = (u) => { if (!u) return null; try { const x = new URL(u, location.href); return /^https?:$/.test(x.protocol) ? x.href : null; } catch { return null; } };
+const shop = safeUrl(q.get("shop"));
+
+// what to recognise
+const targets = q.getAll("t").map(safeUrl).filter(Boolean), names = q.getAll("n");
+const produce = (q.get("produce") || "").toLowerCase().split(",").map((s) => s.trim().replace(/(es|s)$/, "")).filter(Boolean);
+const PRODUCE_OK = ["apple", "banana", "broccoli", "carrot", "orange"];
+const mode = produce.length ? "produce" : "pack";
+const nameOf = (i) => names[i] || (targets.length > 1 ? P + " " + (i + 1) : P) || "it";
+const plural = (k) => ({ apple: "apples", banana: "bananas", broccoli: "broccoli", carrot: "carrots", orange: "oranges" })[k] || k;
+const what = P || (mode === "produce" ? produce.map(plural).join(" & ") : names.length === 1 ? names[0] : "it");
+
+// what we know from the ad: aisle, side, shelf
+$(".top .p").textContent = "Find " + what + (STORE ? " at " + STORE : "");
+const bits = [SEC, SIDE ? (/^l/i.test(SIDE) ? "left side" : "right side") : "", SHELF].filter(Boolean).join(" · ");
+$(".top .where").innerHTML = (A ? '<span class="aisle">Aisle ' + esc(A) + "</span>" : "") + esc(bits);
+$(".start .p").textContent = "Find " + what + (mode === "produce" ? "" : " on the shelf");
+$(".start .sub").textContent = (A ? "Go to aisle " + A + (SIDE ? ", " + (/^l/i.test(SIDE) ? "left" : "right") + " side" : "") + ". " : "") +
+  (mode === "produce" ? "Then point your camera at the display and we'll highlight them." : "Then point your camera at the shelf and we'll highlight it.");
+const thumbs = $(".thumbs");
+if (mode === "pack") {
+  targets.forEach((u) => { const im = new Image(); im.crossOrigin = "anonymous"; im.src = u; im.alt = ""; thumbs.appendChild(im); });
+  if (targets.length > 2) thumbs.classList.add("many");
+} else thumbs.innerHTML = produce.map((k) => '<span class="emoji">' + ({ apple: "🍎", banana: "🍌", broccoli: "🥦", carrot: "🥕", orange: "🍊" }[k] || "🛒") + "</span>").join("");
+
+function found(text) { $(".scan").classList.add("hidden"); msg.textContent = text; msg.classList.add("found"); if (navigator.vibrate) navigator.vibrate(60); }
+function lost(text) { $(".scan").classList.remove("hidden"); msg.textContent = text; msg.classList.remove("found"); }
+function showActions() { if (shop) $(".bottom .actions").innerHTML = '<a class="btn" href="' + esc(shop) + '">Shop ' + esc(P || what) + "</a>"; }
+function cameraError(e) {
+  $(".start").classList.remove("hidden"); go.textContent = "Try again"; go.disabled = false;
+  $(".start .sub").textContent = "We couldn't open the camera (" + (e && e.name || "error") + "). Allow camera access for this page, then try again.";
+}
+const state = { found: false, which: null };
+window.__shelfFinder = { get found() { return state.found; }, get which() { return state.which; } };
+
+if (mode === "pack") {
+  if (!targets.length && !q.get("mind")) { go.textContent = "No product image given"; throw new Error("missing t"); }
+  const THREE = await import("three");
+  const { MindARThree } = await import("https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-three.prod.js");
+  const { Compiler } = await import("https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image.prod.js");
+  // recognition targets: a precompiled .mind, or compile the pack images here (a few seconds per image, once per visit)
+  let srcUrl = safeUrl(q.get("mind") || ""), aspects = [];
+  const imgs = await Promise.all(targets.map((u) => new Promise((res, rej) => { const im = new Image(); im.crossOrigin = "anonymous"; im.onload = () => res(im); im.onerror = rej; im.src = u; })))
+    .catch((e) => { go.textContent = "Couldn't load the product image"; throw e; });
+  aspects = imgs.map((im) => im.naturalHeight / im.naturalWidth);
+  if (!srcUrl) {
+    const compiler = new Compiler();
+    await compiler.compileImageTargets(imgs, (p) => { go.textContent = "Preparing… " + Math.round(p) + "%"; });
+    srcUrl = URL.createObjectURL(new Blob([compiler.exportData()]));
+  }
+  go.disabled = false; go.textContent = "Start camera";
+  function highlight(h) {
+    const g = new THREE.Group(), mat = new THREE.MeshBasicMaterial({ color: accent, transparent: true, opacity: 0.95, depthTest: false });
+    const t = 0.035, pad = 0.06, W = 1 + pad * 2, H = h + pad * 2;
+    for (const [x, y, sx, sy] of [[0, H / 2, W + t, t], [0, -H / 2, W + t, t], [-W / 2, 0, t, H], [W / 2, 0, t, H]]) {
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(sx, sy), mat); m.position.set(x, y, 0); g.add(m);
+    }
+    const fill = new THREE.Mesh(new THREE.PlaneGeometry(W, H), new THREE.MeshBasicMaterial({ color: accent, transparent: true, opacity: 0.18, depthTest: false }));
+    g.add(fill); g.userData = { mat, fill };
+    return g;
+  }
+  go.addEventListener("click", async () => {
+    go.disabled = true; go.textContent = "Starting…";
+    const mindar = new MindARThree({ container: $("#ar"), imageTargetSrc: srcUrl, uiLoading: "no", uiScanning: "no", uiError: "no", maxTrack: 1, filterMinCF: 0.0001, filterBeta: 0.001 });
+    const { renderer, scene, camera } = mindar, frames = [], t0 = performance.now();
+    const n = Math.max(1, targets.length);
+    for (let i = 0; i < n; i++) {
+      const anchor = mindar.addAnchor(i), f = highlight(aspects[i] || 1);
+      anchor.group.add(f); frames.push(f);
+      anchor.onTargetFound = () => { state.found = true; state.which = i; found("Found it! " + nameOf(i) + (targets.length > 1 ? "" : " is right here")); };
+      anchor.onTargetLost = () => { if (state.which === i) { state.found = false; state.which = null; lost("Point your camera at the shelf"); } };
+    }
+    try { await mindar.start(); } catch (e) { cameraError(e); return; }
+    $(".start").classList.add("hidden"); $(".scan").classList.remove("hidden"); msg.textContent = "Point your camera at the shelf"; showActions();
+    renderer.setAnimationLoop(() => {
+      const k = (Math.sin((performance.now() - t0) / 260) + 1) / 2;
+      for (const f of frames) { f.userData.mat.opacity = 0.65 + 0.35 * k; f.userData.fill.material.opacity = 0.08 + 0.16 * k; }
+      renderer.render(scene, camera);
+    });
+  });
+} else {
+  // loose produce: COCO-SSD object detection on the camera feed, boxes drawn over matching items
+  const bad = produce.filter((k) => !PRODUCE_OK.includes(k));
+  if (bad.length) { go.textContent = "Can't recognise " + bad.join(", "); throw new Error("unsupported produce"); }
+  const load = (src) => new Promise((res, rej) => { const s = document.createElement("script"); s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+  let model;
+  try {
+    await load("https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js");
+    await load("https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js");
+    go.textContent = "Preparing…";
+    model = await window.cocoSsd.load({ base: "lite_mobilenet_v2" });
+  } catch (e) { go.textContent = "Couldn't load the recogniser"; throw e; }
+  go.disabled = false; go.textContent = "Start camera";
+  const canvas = $("#boxes"), g = canvas.getContext("2d");
+  go.addEventListener("click", async () => {
+    go.disabled = true; go.textContent = "Starting…";
+    const v = document.createElement("video"); v.className = "own"; v.playsInline = true; v.muted = true; v.autoplay = true; $("#ar").appendChild(v);
+    try {
+      v.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 } }, audio: false });
+      await v.play();
+    } catch (e) { v.remove(); cameraError(e); return; }
+    $(".start").classList.add("hidden"); $(".scan").classList.remove("hidden"); msg.textContent = "Point your camera at the display"; showActions();
+    let hits = 0, t0 = performance.now();
+    async function tick() {
+      const W = canvas.width = innerWidth * devicePixelRatio, H = canvas.height = innerHeight * devicePixelRatio;
+      const vw = v.videoWidth, vh = v.videoHeight;
+      if (vw && vh) {
+        const preds = (await model.detect(v, 20, 0.35)).filter((p) => produce.includes(p.class));
+        // map video pixels to the screen (the video is shown object-fit: cover)
+        const s = Math.max(W / vw, H / vh), ox = (W - vw * s) / 2, oy = (H - vh * s) / 2;
+        g.clearRect(0, 0, W, H);
+        const k = (Math.sin((performance.now() - t0) / 260) + 1) / 2;
+        g.lineWidth = 4 * devicePixelRatio; g.strokeStyle = accent; g.fillStyle = accent;
+        for (const p of preds) {
+          const [x, y, w, h] = p.bbox, X = ox + x * s, Y = oy + y * s, Wb = w * s, Hb = h * s;
+          g.globalAlpha = 0.1 + 0.15 * k; g.fillRect(X, Y, Wb, Hb);
+          g.globalAlpha = 0.7 + 0.3 * k; g.strokeRect(X, Y, Wb, Hb);
+        }
+        g.globalAlpha = 1;
+        hits = preds.length ? Math.min(3, hits + 1) : Math.max(0, hits - 1);
+        if (hits >= 2 && !state.found) { state.found = true; state.which = preds[0].class; found("Found them! " + (P ? P + " " : "") + plural(preds[0].class) + " are right here"); }
+        if (hits === 0 && state.found) { state.found = false; state.which = null; lost("Point your camera at the display"); }
+      }
+      requestAnimationFrame(tick);
+    }
+    tick();
+  });
+}
+</script>
+</body>
+</html>
