@@ -1,5 +1,8 @@
 {
-  "version": "0.10.1",
+  "version": "0.10.2",
   "date": "2026-12-04",
-  "url": "https://github.com/ushah-ux/celtra-mcp/releases/tag/v0.10.1"
+  "url": "https://github.com/ushah-ux/celtra-mcp/releases/tag/v0.10.2",
+  "notes": "",
+  "file": "server-0.10.2.mjs.enc",
+  "sha256": "77c4c0f3ce8e710d157d721ac65eee77f6c5ca7e4b5b87a93fed1cbce6c5d542"
 }
